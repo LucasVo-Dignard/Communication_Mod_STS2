@@ -1,6 +1,7 @@
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Models; 
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Cards;
@@ -8,6 +9,8 @@ using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Runs; 
 using Godot; 
 using System; 
+using System.Globalization;
+using System.Reflection;
 using System.Text; 
 using System.Text.Json; 
 using System.Linq;
@@ -15,6 +18,109 @@ using System.Collections.Generic;
 using System.Threading.Tasks; 
 
 namespace Communication_Mod.Communication_ModCode;
+
+[ModInitializer("Initialize")]
+public static class CommunicationModEntry
+{
+    private static bool _initialized;
+
+    public static void Initialize()
+    {
+        if (_initialized) return;
+        _initialized = true;
+        var harmony = new Harmony("com.drb.communication_mod");
+        int patched = 0;
+        foreach (var type in typeof(CommunicationModEntry).Assembly.GetTypes())
+        {
+            if (type.GetCustomAttributes(typeof(HarmonyPatch), false).Length == 0)
+                continue;
+            try
+            {
+                harmony.CreateClassProcessor(type).Patch();
+                patched++;
+                Log.Info($"[Communication_Mod] Patched: {type.Name}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Communication_Mod] Failed to patch {type.FullName}: {ex.Message}");
+            }
+        }
+        Log.Info($"[Communication_Mod] Initialized: {patched} patch class(es) applied.");
+    }
+}
+
+public static class MainFile
+{
+    public static double TargetTimeScale { get; private set; } = 3.0;
+    private static readonly double[] SpeedPresets = { 1.0, 2.0, 3.0, 4.0 };
+
+    static MainFile()
+    {
+        var envSpeed = System.Environment.GetEnvironmentVariable("SPIRE_AI_SPEED");
+        if (!string.IsNullOrWhiteSpace(envSpeed) &&
+            double.TryParse(envSpeed.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
+            double.IsFinite(parsed))
+        {
+            TargetTimeScale = Math.Clamp(parsed, 1.0, 4.0);
+        }
+        else
+        {
+            TargetTimeScale = Math.Clamp(TargetTimeScale, 1.0, 4.0);
+        }
+    }
+
+    public static void ApplyTimeScale()
+    {
+        Godot.Engine.TimeScale = TargetTimeScale;
+        try
+        {
+            var saveManager = MegaCrit.Sts2.Core.Saves.SaveManager.Instance;
+            if (saveManager?.IsPrefsLoaded == true &&
+                saveManager.PrefsSave?.FastMode == MegaCrit.Sts2.Core.Settings.FastModeType.Normal)
+            {
+                saveManager.PrefsSave.FastMode = MegaCrit.Sts2.Core.Settings.FastModeType.Fast;
+            }
+        }
+        catch { }
+    }
+
+    public static double CycleTimeScale()
+    {
+        double next = SpeedPresets[0];
+        foreach (double preset in SpeedPresets)
+        {
+            if (preset > TargetTimeScale + 1e-6)
+            {
+                next = preset;
+                break;
+            }
+        }
+
+        TargetTimeScale = next;
+        ApplyTimeScale();
+        Log.Info($"[SPEED] TimeScale set to {TargetTimeScale:0.0}x");
+        return TargetTimeScale;
+    }
+
+    public static int ScaledDelay(int baseMs, int minMs = 90)
+    {
+        return baseMs <= minMs
+            ? baseMs
+            : Math.Max(minMs, (int)Math.Round(baseMs / Math.Max(1.0, Godot.Engine.TimeScale)));
+    }
+}
+
+[HarmonyPatch(typeof(MegaCrit.Sts2.Core.Nodes.NBackgroundModeHandler), "EnterBackgroundMode")]
+public static class BackgroundModeThrottleBypassPatch
+{
+    public static bool Prefix() => false;
+}
+
+[HarmonyPatch(typeof(MegaCrit.Sts2.Core.Nodes.NGame), "_Ready")]
+public static class GameReadyTimeScalePatch
+{
+    public static void Postfix() => MainFile.ApplyTimeScale();
+}
 
 public static class AIActionExecutor
 {
@@ -72,6 +178,30 @@ public static class AIActionExecutor
                     else
                     {
                          Log.Warn($"[AI ACTION] Card rejected (e.g., not enough energy or invalid target).");
+                    }
+                }
+            }
+            else if (actionType == "UsePotion")
+            {
+                int potionIndex = root.GetProperty("PotionIndex").GetInt32();
+                int targetIndex = root.GetProperty("TargetIndex").GetInt32();
+
+                var potionSlots = player.PotionSlots;
+                var enemies = currentState.Enemies;
+
+                if (potionSlots != null && potionIndex >= 0 && potionIndex < potionSlots.Count)
+                {
+                    var potion = potionSlots[potionIndex];
+                    if (potion != null)
+                    {
+                        Creature targetCreature = null;
+                        if (targetIndex >= 0 && targetIndex < enemies.Count)
+                        {
+                            targetCreature = enemies[targetIndex].Monster?.Creature;
+                        }
+                        bool requiresTarget = potion.TargetType == TargetType.AnyEnemy || potion.TargetType == TargetType.AnyAlly;
+                        Log.Info($"[AI ACTION] AI wants to use potion [{potionIndex}]: {potion.Id.Entry} on target {targetIndex}");
+                        potion.EnqueueManualUse(requiresTarget ? targetCreature : null);
                     }
                 }
             }
@@ -188,12 +318,31 @@ public static class AIDataScanner
             {
                 playerCreature.CurrentHp,
                 MaxHp = playerCreature.MaxHp,
+                Block = playerCreature.Block,
                 Energy = combatState?.Energy ?? 0,
                 MaxEnergy = combatState?.MaxEnergy ?? 0,
                 Stars = combatState?.Stars ?? 0,
                 Gold = player.Gold,
                 MaxPotions = player.MaxPotionCount,
                 Potions = player.PotionSlots?.Where(p => p != null).Select(p => p.Id.Entry).ToList() ?? new List<string>(),
+                PotionSlots = player.PotionSlots?.Select((p, idx) => p == null ? null : new
+                {
+                    SlotIndex = idx,
+                    PotionId = p.Id.Entry,
+                    Usage = p.Usage.ToString(),
+                    TargetType = p.TargetType.ToString(),
+                    CanUse = p.PassesCustomUsabilityCheck,
+                    Damage = GetPotionValue(p, x => x.DynamicVars.Damage.IntValue),
+                    Block = GetPotionValue(p, x => x.DynamicVars.Block.IntValue),
+                    Heal = GetPotionValue(p, x => x.DynamicVars.Heal.IntValue),
+                    DrawsCards = GetPotionValue(p, x => x.DynamicVars.Cards.IntValue),
+                    GivesEnergy = GetPotionValue(p, x => x.DynamicVars.Energy.IntValue),
+                    GivesStrength = GetPotionValue(p, x => x.DynamicVars.Strength.IntValue),
+                    GivesDexterity = GetPotionValue(p, x => x.DynamicVars.Dexterity.IntValue),
+                    AppliesVulnerable = GetPotionValue(p, x => x.DynamicVars.Vulnerable.IntValue),
+                    AppliesWeak = GetPotionValue(p, x => x.DynamicVars.Weak.IntValue),
+                    AppliesPoison = GetPotionValue(p, x => x.DynamicVars.Poison.IntValue)
+                }).Where(x => x != null).Cast<object>().ToList() ?? new List<object>(),
                 OrbSlots = combatState?.OrbQueue?.Capacity ?? 0,
                 Orbs = combatState?.OrbQueue?.Orbs?.Select(o => o.Id.Entry).ToList() ?? new List<string>(),
                 Relics = player.Relics.Select(r => new 
@@ -226,7 +375,33 @@ public static class AIDataScanner
                 HandPile = handCards.Select(k => new
                 {
                     Card_Name = k.Id.Entry,
-                    Card_ID = k.GetHashCode()
+                    Card_ID = k.GetHashCode(),
+                    Type = k.Type.ToString(),
+                    Rarity = k.Rarity.ToString(),
+                    IsUpgraded = k.IsUpgraded,
+                    UpgradeLevel = k.CurrentUpgradeLevel,
+                    Cost = k.EnergyCost.CostsX ? "X" : k.EnergyCost.GetResolved().ToString(),
+                    StarCost = k.HasStarCostX ? "X" : k.CurrentStarCost.ToString(),
+                    TargetType = k.TargetType.ToString(),
+                    IsPlayable = k.CanPlay(),
+                    CanPlay = k.CanPlay(),
+                    Keywords = k.Keywords.Select(kw => kw.ToString()).ToList(),
+                    HitCount = 1,
+                    ReplayCount = GetEffectiveReplayCount(k),
+                    Enchantment = GetEnchantmentId(k),
+                    EnchantmentAmount = GetEnchantmentAmount(k),
+                    EnchantmentActive = IsEnchantmentActive(k),
+                    Affliction = GetAfflictionId(k),
+                    AfflictionAmount = GetAfflictionAmount(k),
+                    Damage = GetCardValue(k, x => x.DynamicVars.Damage.IntValue),
+                    Block = GetCardValue(k, x => x.DynamicVars.Block.IntValue),
+                    DrawsCards = GetCardValue(k, x => x.DynamicVars.Cards.IntValue),
+                    GivesEnergy = GetCardValue(k, x => x.DynamicVars.Energy.IntValue),
+                    AppliesVulnerable = GetCardValue(k, x => x.DynamicVars.Vulnerable.IntValue),
+                    AppliesWeak = GetCardValue(k, x => x.DynamicVars.Weak.IntValue),
+                    AppliesPoison = GetCardValue(k, x => x.DynamicVars.Poison.IntValue),
+                    GivesStrength = GetCardValue(k, x => x.DynamicVars.Strength.IntValue),
+                    GivesDexterity = GetCardValue(k, x => x.DynamicVars.Dexterity.IntValue)
                 }).ToList(),
                 ExhaustCount = exhaustPile.Count,
                 ExhaustPile = exhaustPile.Select(k => new
@@ -245,6 +420,9 @@ public static class AIDataScanner
                     MonsterId = e.Monster!.Id.Entry,
                     CurrentHp = e.CurrentHp,
                     MaxHp = e.MaxHp,
+                    Block = e.Block,
+                    IsAlive = e.IsAlive,
+                    IsHittable = e.IsHittable,
                     Intents = e.Monster.NextMove?.Intents == null ? new List<object>() : 
                         ((IEnumerable<object>)e.Monster.NextMove.Intents).Select(ExtractIntentData).ToList(),
                     Powers = e.Powers.Select(p => new 
@@ -291,16 +469,30 @@ public static class AIDataScanner
                     return new 
                     {
                         CardId = k.Id.Entry,
+                        Type = k.Type.ToString(),
+                        Rarity = k.Rarity.ToString(),
                         IsUpgraded = k.IsUpgraded,
+                        UpgradeLevel = k.CurrentUpgradeLevel,
                         TotalCount = g.Count(), 
                         Cost = k.EnergyCost.CostsX ? "X" : k.EnergyCost.GetResolved().ToString(),
+                        StarCost = k.HasStarCostX ? "X" : k.CurrentStarCost.ToString(),
                         TargetType = k.TargetType.ToString(),
+                        Keywords = k.Keywords.Select(kw => kw.ToString()).ToList(),
+                        ReplayCount = GetEffectiveReplayCount(k),
+                        Enchantment = GetEnchantmentId(k),
+                        EnchantmentAmount = GetEnchantmentAmount(k),
+                        EnchantmentActive = IsEnchantmentActive(k),
+                        Affliction = GetAfflictionId(k),
+                        AfflictionAmount = GetAfflictionAmount(k),
                         Damage = GetCardValue(k, x => x.DynamicVars.Damage.IntValue),
                         Block = GetCardValue(k, x => x.DynamicVars.Block.IntValue),
                         DrawsCards = GetCardValue(k, x => x.DynamicVars.Cards.IntValue),
                         GivesEnergy = GetCardValue(k, x => x.DynamicVars.Energy.IntValue),
                         AppliesVulnerable = GetCardValue(k, x => x.DynamicVars.Vulnerable.IntValue),
-                        AppliesWeak = GetCardValue(k, x => x.DynamicVars.Weak.IntValue)
+                        AppliesWeak = GetCardValue(k, x => x.DynamicVars.Weak.IntValue),
+                        AppliesPoison = GetCardValue(k, x => x.DynamicVars.Poison.IntValue),
+                        GivesStrength = GetCardValue(k, x => x.DynamicVars.Strength.IntValue),
+                        GivesDexterity = GetCardValue(k, x => x.DynamicVars.Dexterity.IntValue)
                     };
                 }).ToList();
                 
@@ -337,10 +529,10 @@ public static class AIDataScanner
                     }
                     
                     if (!isBusy) break; 
-                    await Task.Delay(100);
+                    await Task.Delay(MainFile.ScaledDelay(100, 40));
                 }
                 
-                await Task.Delay(500);
+                await Task.Delay(MainFile.ScaledDelay(500, 120));
                 
                 if (RunManager.Instance?.ActionExecutor?.CurrentlyRunningAction != null)
                 {
@@ -399,6 +591,69 @@ public static class AIDataScanner
     private static int GetCardValue(CardModel card, Func<CardModel, int> selector)
     {
         try { return card.DynamicVars == null ? 0 : selector(card); }
+        catch { return 0; }
+    }
+
+    private static string GetEnchantmentId(CardModel k)
+    {
+        try { return k?.Enchantment?.Id.Entry ?? ""; }
+        catch { return ""; }
+    }
+
+    private static int GetEnchantmentAmount(CardModel k)
+    {
+        try
+        {
+            var ench = k?.Enchantment;
+            if (ench == null) return 0;
+            var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy;
+            var extraProp = ench.GetType().GetProperty("ExtraDamage", flags);
+            if (extraProp != null && extraProp.GetValue(ench) is int extraDmg && extraDmg > 0)
+                return extraDmg;
+            var extraField = ench.GetType().GetField("ExtraDamage", flags) ?? ench.GetType().GetField("_extraDamage", flags);
+            if (extraField != null && extraField.GetValue(ench) is int extraFieldDmg && extraFieldDmg > 0)
+                return extraFieldDmg;
+            return ench.Amount;
+        }
+        catch { return 0; }
+    }
+
+    private static bool IsEnchantmentActive(CardModel k)
+    {
+        try
+        {
+            return k?.Enchantment != null && !string.Equals(k.Enchantment.Status.ToString(), "Disabled", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static string GetAfflictionId(CardModel k)
+    {
+        try { return k?.Affliction?.Id.Entry ?? ""; }
+        catch { return ""; }
+    }
+
+    private static int GetAfflictionAmount(CardModel k)
+    {
+        try { return k?.Affliction?.Amount ?? 0; }
+        catch { return 0; }
+    }
+
+    private static int GetEffectiveReplayCount(CardModel k)
+    {
+        int count = 1 + k.BaseReplayCount + k.ExtraReplayThisTurn;
+        try
+        {
+            if (k.Enchantment != null)
+                count = k.Enchantment.EnchantPlayCount(count);
+        }
+        catch { }
+        return count;
+    }
+
+    private static int GetPotionValue(PotionModel potion, Func<PotionModel, int> selector)
+    {
+        try { return potion.DynamicVars == null ? 0 : selector(potion); }
         catch { return 0; }
     }
 
